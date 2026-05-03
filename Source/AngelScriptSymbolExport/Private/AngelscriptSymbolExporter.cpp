@@ -111,11 +111,12 @@ FAngelscriptExportResult UAngelscriptSymbolExporter::ExportSymbols(const FString
 		// 无法获取头文件路径，跳过该类型
 		if (CppHeader.IsEmpty())
 		{
-			// 如果是委托类型，直接跳过，它不是某个类的成员变量
-			if (ScriptType->GetFlags() & asOBJ_FUNCDEF)
+			// 符合 ts 端的 isEvent 或 isDelegate，直接跳过，不是某个类的成员变量
+			if (IsEventType(ScriptType) || IsDelegateType(ScriptType))
 			{
 				continue;
 			}
+
 			Result.SkippedCount++;
 			Result.SkippedSymbols.Add(FString::Printf(TEXT("%s (no header)"), *TypeName));
 			continue;
@@ -346,6 +347,20 @@ FString UAngelscriptSymbolExporter::CalculateExportPath(const FString& CppHeader
 	}
 
 	return FPaths::Combine(ExportBasePath, TEXT("AngelScript"), Normalized);
+}
+
+bool UAngelscriptSymbolExporter::IsEventType(asITypeInfo* Type)
+{
+	if (Type == nullptr)
+		return false;
+	return Type->GetMethodByName("Broadcast") != nullptr;
+}
+
+bool UAngelscriptSymbolExporter::IsDelegateType(asITypeInfo* Type)
+{
+	if (Type == nullptr)
+		return false;
+	return Type->GetMethodByName("ExecuteIfBound") != nullptr;
 }
 
 /**

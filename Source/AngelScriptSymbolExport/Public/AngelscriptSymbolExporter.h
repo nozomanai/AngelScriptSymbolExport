@@ -115,6 +115,22 @@ private:
 	static bool ShouldSkipType(asITypeInfo* Type, const FString& TypeName);
 
 	/**
+	 * 判断类型是否是 Event（多播委托）
+	 * 通过检查是否有 Broadcast 方法来判断
+	 * @param Type Angelscript 类型信息
+	 * @return true 表示是 Event 类型
+	 */
+	static bool IsEventType(asITypeInfo* Type);
+
+	/**
+	 * 判断类型是否是 Delegate（单播委托）
+	 * 通过检查是否有 ExecuteIfBound 方法来判断
+	 * @param Type Angelscript 类型信息
+	 * @return true 表示是 Delegate 类型
+	 */
+	static bool IsDelegateType(asITypeInfo* Type);
+
+	/**
 	 * 获取类型声明字符串
 	 * @param TypeId 类型 ID
 	 * @param Engine Angelscript 引擎
