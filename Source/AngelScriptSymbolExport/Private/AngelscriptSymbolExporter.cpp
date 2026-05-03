@@ -1,0 +1,809 @@
+#include "AngelscriptSymbolExporter.h"
+#include "AngelscriptManager.h"
+#include "AngelscriptDocs.h"
+#include "AngelscriptType.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "HAL/PlatformFileManager.h"
+
+#if WITH_EDITOR
+#include "SourceCodeNavigation.h"
+#endif
+
+#include "JsonObjectConverter.h"
+
+#include "StartAngelscriptHeaders.h"
+#include "AngelscriptInclude.h"
+#include "AngelscriptManager.h"
+#include "as_scriptfunction.h"
+#include "as_objecttype.h"
+#include "as_scriptengine.h"
+#include "EndAngelscriptHeaders.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogAngelscriptExporter, Log, All);
+
+/** 内置类型到头文件路径的映射表 */
+static TMap<FString, FString> G_BuiltinTypeHeaderMap;
+
+/**
+ * 获取内置类型头文件映射表
+ * 这些类型没有 UScriptStruct/UClass 关联，需要手动指定头文件路径
+ */
+static const TMap<FString, FString>& GetBuiltinTypeHeaderMap()
+{
+	if (G_BuiltinTypeHeaderMap.Num() == 0)
+	{
+		G_BuiltinTypeHeaderMap.Add(TEXT("FString"), TEXT("../../../Engine/Source/Runtime/Core/Public/Containers/UnrealString.h"));
+		G_BuiltinTypeHeaderMap.Add(TEXT("FName"), TEXT("../../../Engine/Source/Runtime/Core/Public/UObject/NameTypes.h"));
+		G_BuiltinTypeHeaderMap.Add(TEXT("FText"), TEXT("../../../Engine/Source/Runtime/Core/Public/Internationalization/Text.h"));
+		G_BuiltinTypeHeaderMap.Add(TEXT("TArray"), TEXT("../../../Engine/Source/Runtime/Core/Public/Containers/Array.h"));
+		G_BuiltinTypeHeaderMap.Add(TEXT("TMap"), TEXT("../../../Engine/Source/Runtime/Core/Public/Containers/Map.h"));
+		G_BuiltinTypeHeaderMap.Add(TEXT("TSet"), TEXT("../../../Engine/Source/Runtime/Core/Public/Containers/Set.h"));
+		G_BuiltinTypeHeaderMap.Add(TEXT("TWeakObjectPtr"), TEXT("../../../Engine/Source/Runtime/Core/Public/UObject/WeakObjectPtr.h"));
+		G_BuiltinTypeHeaderMap.Add(TEXT("TSoftObjectPtr"), TEXT("../../../Engine/Source/Runtime/Core/Public/UObject/SoftObjectPtr.h"));
+		G_BuiltinTypeHeaderMap.Add(TEXT("TSubclassOf"), TEXT("../../../Engine/Source/Runtime/Core/Public/UObject/Class.h"));
+	}
+	return G_BuiltinTypeHeaderMap;
+}
+
+/**
+ * 导出符号到指定路径
+ * 主导出函数，遍历所有类型、枚举、全局函数并生成 .as 文件
+ */
+FAngelscriptExportResult UAngelscriptSymbolExporter::ExportSymbols(const FString& ExportBasePath)
+{
+	FAngelscriptExportResult Result;
+
+	// 符号导出仅在编辑器构建中可用
+#if !WITH_EDITOR
+	Result.Errors.Add(TEXT("Symbol export is only available in editor builds"));
+	return Result;
+#endif
+
+	// 检查 Angelscript 引擎是否已初始化
+	auto* ScriptEngine = FAngelscriptManager::Get().Engine;
+	if (ScriptEngine == nullptr)
+	{
+		Result.Errors.Add(TEXT("Angelscript engine not initialized"));
+		return Result;
+	}
+
+	double StartTime = FPlatformTime::Seconds();
+
+	// 按 cppHeader 分组存储内容
+	TMap<FString, FString> ContentByHeader;
+
+	// 类型名到 cppHeader 的映射（用于 MixIn 全局函数）
+	TMap<FString, FString> TypeNameToHeader;
+
+	// 遍历所有类型（类和结构体）
+	int32 TypeCount = ScriptEngine->GetObjectTypeCount();
+	for (int32 TypeIndex = 0; TypeIndex < TypeCount; ++TypeIndex)
+	{
+		auto* ScriptType = ScriptEngine->GetObjectTypeByIndex(TypeIndex);
+		FString TypeName = ANSI_TO_TCHAR(ScriptType->GetName());
+
+		// 跳过空名称或以 '_' 开头的内部类型
+		if (TypeName.IsEmpty() || TypeName[0] == '_')
+			continue;
+
+		// 检查是否应该跳过该类型
+		if (ShouldSkipType(ScriptType, TypeName))
+		{
+			Result.SkippedCount++;
+			Result.SkippedSymbols.Add(TypeName);
+			continue;
+		}
+
+		// 获取类型的 C++ 头文件路径
+		FString CppHeader = GetCppHeaderForType(ScriptType);
+		if (CppHeader.IsEmpty())
+		{
+			// 尝试从内置类型映射表中查找
+			const TMap<FString, FString>& BuiltinMap = GetBuiltinTypeHeaderMap();
+			const FString* BuiltinHeader = BuiltinMap.Find(TypeName);
+			if (BuiltinHeader != nullptr)
+			{
+				CppHeader = *BuiltinHeader;
+			}
+		}
+
+		// 无法获取头文件路径，跳过该类型
+		if (CppHeader.IsEmpty())
+		{
+			// 如果是委托类型，直接跳过，它不是某个类的成员变量
+			if (ScriptType->GetFlags() & asOBJ_FUNCDEF)
+			{
+				continue;
+			}
+			Result.SkippedCount++;
+			Result.SkippedSymbols.Add(FString::Printf(TEXT("%s (no header)"), *TypeName));
+			continue;
+		}
+
+		// 记录类型名到头文件的映射（用于 MixIn 全局函数）
+		TypeNameToHeader.Add(TypeName, CppHeader);
+
+		// 生成类型内容
+		FString Content = GenerateTypeContent(ScriptType, ScriptEngine);
+		if (Content.IsEmpty())
+			continue;
+
+		// 按头文件路径分组存储
+		FString& ExistingContent = ContentByHeader.FindOrAdd(CppHeader);
+		ExistingContent += Content;
+		Result.ExportedCount++;
+	}
+
+	// 遍历所有枚举类型
+	int32 EnumCount = ScriptEngine->GetEnumCount();
+	for (int32 EnumIndex = 0; EnumIndex < EnumCount; ++EnumIndex)
+	{
+		auto* EnumType = ScriptEngine->GetEnumByIndex(EnumIndex);
+		FString EnumName = ANSI_TO_TCHAR(EnumType->GetName());
+
+		// 跳过以 "__" 开头的内部枚举
+		if (EnumName.IsEmpty() || EnumName.StartsWith(TEXT("__")))
+			continue;
+
+		// 获取枚举的 C++ 头文件路径
+		FString CppHeader = GetCppHeaderForEnum(EnumType);
+		if (CppHeader.IsEmpty())
+		{
+			Result.SkippedCount++;
+			Result.SkippedSymbols.Add(FString::Printf(TEXT("%s (enum, no header)"), *EnumName));
+			continue;
+		}
+
+		// 生成枚举内容
+		FString Content = GenerateEnumContent(EnumType, ScriptEngine);
+		if (Content.IsEmpty())
+			continue;
+
+		FString& ExistingContent = ContentByHeader.FindOrAdd(CppHeader);
+		ExistingContent += Content;
+		Result.ExportedCount++;
+	}
+
+	// 按命名空间分组全局函数
+	TMap<FString, TArray<asIScriptFunction*>> FunctionsByNamespace;
+
+	int32 GlobalFuncCount = ScriptEngine->GetGlobalFunctionCount();
+	for (int32 FuncIndex = 0; FuncIndex < GlobalFuncCount; ++FuncIndex)
+	{
+		auto* Func = ScriptEngine->GetGlobalFunctionByIndex(FuncIndex);
+		FString Namespace = ANSI_TO_TCHAR(Func->GetNamespace());
+		FunctionsByNamespace.FindOrAdd(Namespace).Add(Func);
+	}
+
+	// 生成每个命名空间的内容
+	for (auto& Pair : FunctionsByNamespace)
+	{
+		FString Content = GenerateNamespaceContent(Pair.Key, ScriptEngine);
+		if (Content.IsEmpty())
+			continue;
+
+		// 检查命名空间是否匹配到已导出的类型
+		FString* MatchedHeader = TypeNameToHeader.Find(Pair.Key);
+		if (MatchedHeader != nullptr)
+		{
+			// 匹配成功，追加到该类型所在文件的末尾
+			FString& ExistingContent = ContentByHeader.FindOrAdd(*MatchedHeader);
+			ExistingContent += Content;
+		}
+		else
+		{
+			// 匹配失败，使用虚拟头文件路径单独成文件
+			FString VirtualHeader = FString::Printf(TEXT("../../../Engine/Source/Runtime/Engine/Classes/GlobalFunctions/%s.h"), *Pair.Key);
+			FString& ExistingContent = ContentByHeader.FindOrAdd(VirtualHeader);
+			ExistingContent += Content;
+		}
+		Result.ExportedCount++;
+	}
+
+	// 写入所有文件
+	for (auto& Pair : ContentByHeader)
+	{
+		FString ExportPath = CalculateExportPath(Pair.Key, ExportBasePath);
+
+		// 确保目录存在
+		FString Directory = FPaths::GetPath(ExportPath);
+		IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+		if (!PlatformFile.DirectoryExists(*Directory))
+		{
+			PlatformFile.CreateDirectoryTree(*Directory);
+		}
+
+		// 写入文件（UTF-8 无 BOM）
+		if (!FFileHelper::SaveStringToFile(Pair.Value, *ExportPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+		{
+			Result.Errors.Add(FString::Printf(TEXT("Failed to write file: %s"), *ExportPath));
+		}
+	}
+
+	double EndTime = FPlatformTime::Seconds();
+	UE_LOG(LogAngelscriptExporter, Log, TEXT("Symbol export completed in %.3f seconds. Exported: %d, Skipped: %d"),
+		(EndTime - StartTime), Result.ExportedCount, Result.SkippedCount);
+
+	return Result;
+}
+
+void UAngelscriptSymbolExporter::ExportAngelScriptSymbols(const FString& ExportBasePath)
+{
+	const FAngelscriptExportResult& AngelscriptExportResult = ExportSymbols(ExportBasePath);
+
+	FString JsonString;
+	if (FJsonObjectConverter::UStructToJsonObjectString(FAngelscriptExportResult::StaticStruct(), &AngelscriptExportResult, JsonString, 0, 0))
+	{
+		UE_LOG(LogAngelscriptExporter, Log, TEXT("Export Result JSON:\n%s"), *JsonString);
+	}
+	else
+	{
+		UE_LOG(LogAngelscriptExporter, Error, TEXT("Failed to convert export result to JSON"));
+	}
+}
+
+/**
+ * 获取类型的 C++ 头文件路径
+ * 从 UScriptStruct 或 UClass 获取关联的头文件路径
+ */
+FString UAngelscriptSymbolExporter::GetCppHeaderForType(asITypeInfo* Type)
+{
+#if WITH_EDITOR
+	if (Type == nullptr)
+		return FString();
+
+	// 值类型（结构体）
+	if ((Type->GetFlags() & asOBJ_VALUE) != 0)
+	{
+		UScriptStruct* UnrealStruct = (UScriptStruct*)Type->GetUserData();
+		if (UnrealStruct != nullptr)
+		{
+			FString HeaderPath;
+			if (FSourceCodeNavigation::FindClassHeaderPath(UnrealStruct, HeaderPath))
+			{
+				return HeaderPath;
+			}
+		}
+	}
+
+	// 引用类型（类）
+	if (Type->GetFlags() & asOBJ_REF)
+	{
+		UClass* UnrealClass = (UClass*)Type->GetUserData();
+		if (UnrealClass != nullptr)
+		{
+			FString HeaderPath;
+			if (FSourceCodeNavigation::FindClassHeaderPath(UnrealClass, HeaderPath))
+			{
+				return HeaderPath;
+			}
+		}
+	}
+#else
+	(void)Type;
+#endif
+
+	return FString();
+}
+
+/**
+ * 获取枚举类型的 C++ 头文件路径
+ */
+FString UAngelscriptSymbolExporter::GetCppHeaderForEnum(asITypeInfo* EnumType)
+{
+#if WITH_EDITOR
+	if (EnumType == nullptr)
+		return FString();
+
+	UEnum* UnrealEnum = (UEnum*)EnumType->GetUserData();
+	if (UnrealEnum != nullptr)
+	{
+		FString HeaderPath;
+		if (FSourceCodeNavigation::FindClassHeaderPath(UnrealEnum, HeaderPath))
+		{
+			return HeaderPath;
+		}
+	}
+#else
+	(void)EnumType;
+#endif
+
+	return FString();
+}
+
+/**
+ * 根据 C++ 头文件路径计算导出文件路径
+ * 转换规则：
+ * 1. 将路径分隔符统一为 '/'
+ * 2. 去掉 '../' 前缀
+ * 3. 将 .h/.hpp 扩展名替换为 .as
+ * 4. 拼接到 ExportBasePath/AngelScript/ 目录下
+ */
+FString UAngelscriptSymbolExporter::CalculateExportPath(const FString& CppHeader, const FString& ExportBasePath)
+{
+	FString Normalized = CppHeader;
+
+	// 统一路径分隔符
+	Normalized.ReplaceInline(TEXT("\\"), TEXT("/"));
+
+	// 去掉 '../' 前缀
+	while (Normalized.StartsWith(TEXT("../")))
+	{
+		Normalized.RemoveAt(0, 3);
+	}
+
+	// 替换扩展名
+	if (Normalized.EndsWith(TEXT(".h")))
+	{
+		Normalized.LeftChopInline(2);
+		Normalized += TEXT(".as");
+	}
+	else if (Normalized.EndsWith(TEXT(".hpp")))
+	{
+		Normalized.LeftChopInline(4);
+		Normalized += TEXT(".as");
+	}
+
+	return FPaths::Combine(ExportBasePath, TEXT("AngelScript"), Normalized);
+}
+
+/**
+ * 判断是否应该跳过该类型
+ * 跳过条件：
+ * 1. 类型指针为空
+ * 2. 泛型实例（包含 '<' 和 '>'）
+ * 3. 以 "__" 开头的内部类型
+ */
+bool UAngelscriptSymbolExporter::ShouldSkipType(asITypeInfo* Type, const FString& TypeName)
+{
+	if (Type == nullptr)
+		return true;
+
+	// 跳过泛型实例
+	if (TypeName.Contains(TEXT("<")) && TypeName.Contains(TEXT(">")))
+		return true;
+
+	// 跳过内部类型
+	if (TypeName.StartsWith(TEXT("__")))
+		return true;
+
+	return false;
+}
+
+/**
+ * 获取类型声明字符串
+ * 根据 TypeId 和 Flags 生成类型声明，包括引用修饰符
+ */
+FString UAngelscriptSymbolExporter::GetDecl(int TypeId, asIScriptEngine* Engine, asDWORD* Flags)
+{
+	if (TypeId == -1 || Engine == nullptr)
+		return TEXT("?");
+
+	const char* DeclRaw = Engine->GetTypeDeclaration(TypeId);
+	FString Decl = ANSI_TO_TCHAR(DeclRaw);
+
+	// 添加引用修饰符
+	if (Flags != nullptr)
+	{
+		if ((*Flags & asTM_CONST) == 0)
+		{
+			if ((*Flags & asTM_INOUTREF) == asTM_INOUTREF)
+				Decl += TEXT("&");
+			else if ((*Flags & asTM_INOUTREF) == asTM_OUTREF)
+				Decl += TEXT("&out");
+			else if ((*Flags & asTM_INOUTREF) == asTM_INREF)
+				Decl += TEXT("&in");
+		}
+	}
+
+	return Decl;
+}
+
+/**
+ * 格式化方法签名
+ * 生成完整的方法签名，包括返回类型、参数列表、const 修饰符
+ */
+FString UAngelscriptSymbolExporter::FormatMethodSignature(asIScriptFunction* Func, asIScriptEngine* Engine)
+{
+	if (Func == nullptr || Engine == nullptr)
+		return FString();
+
+	FString Result;
+
+	// 返回类型
+	asDWORD ReturnFlags;
+	FString ReturnType = GetDecl(Func->GetReturnTypeId(&ReturnFlags), Engine, &ReturnFlags);
+	Result += ReturnType + TEXT(" ");
+
+	// 方法名
+	Result += ANSI_TO_TCHAR(Func->GetName());
+	Result += TEXT("(");
+
+	// 参数列表
+	int32 ArgCount = Func->GetParamCount();
+	int32 HiddenParam = ((asCScriptFunction*)Func)->hiddenArgumentIndex;
+
+	bool bFirst = true;
+	for (int32 ArgIndex = 0; ArgIndex < ArgCount; ++ArgIndex)
+	{
+		// 跳过隐藏参数
+		if (ArgIndex == HiddenParam)
+			continue;
+
+		const char* ParamNameRaw;
+		const char* ParamDefaultRaw;
+		asDWORD ParamFlags;
+		int ParamType;
+
+		Func->GetParam(ArgIndex, &ParamType, &ParamFlags, &ParamNameRaw, &ParamDefaultRaw);
+
+		// 跳过以 "__" 开头的内部参数
+		if (ParamNameRaw != nullptr && ParamNameRaw[0] == '_' && ParamNameRaw[1] == '_')
+			continue;
+
+		if (!bFirst)
+			Result += TEXT(", ");
+
+		FString Decl = GetDecl(ParamType, Engine, &ParamFlags);
+
+		// 处理 const&in 参数
+		asCObjectType* ObjType = ((asCScriptFunction*)Func)->objectType;
+		if ((ParamFlags & (asTM_INOUTREF | asTM_CONST)) == (asTM_INREF | asTM_CONST) && ObjType != nullptr && ObjType->templateSubTypes.GetLength() == 0)
+			Decl = TEXT("const ") + Decl + TEXT("&in");
+
+		Result += Decl;
+
+		// 参数名
+		if (ParamNameRaw != nullptr)
+		{
+			Result += TEXT(" ");
+			Result += ANSI_TO_TCHAR(ParamNameRaw);
+		}
+
+		// 默认值
+		if (ParamDefaultRaw != nullptr)
+		{
+			FString ParamDefault = ANSI_TO_TCHAR(ParamDefaultRaw);
+			if (ParamDefault.Len() != 0)
+			{
+				Result += TEXT(" = ");
+				Result += ParamDefault;
+			}
+		}
+
+		bFirst = false;
+	}
+
+	Result += TEXT(")");
+
+	// const 修饰符
+	if (Func->IsReadOnly())
+		Result += TEXT(" const");
+
+	return Result;
+}
+
+/**
+ * 生成类型的 .as 文件内容
+ * 生成类或结构体的完整定义，包括文档注释、继承关系、属性、方法
+ */
+FString UAngelscriptSymbolExporter::GenerateTypeContent(asITypeInfo* Type, asIScriptEngine* Engine)
+{
+	if (Type == nullptr || Engine == nullptr)
+		return FString();
+
+	FString TypeName = ANSI_TO_TCHAR(Type->GetName());
+	TArray<FString> Lines;
+
+	int32 TypeId = Type->GetTypeId();
+
+	// 类型文档注释
+	const FString& TypeDoc = FAngelscriptDocs::GetUnrealDocumentationForType(TypeId);
+	if (TypeDoc.Len() != 0)
+	{
+		TArray<FString> DocLines;
+		TypeDoc.ParseIntoArrayLines(DocLines);
+		for (const FString& DocLine : DocLines)
+		{
+			Lines.Add(FString::Printf(TEXT("// %s"), *DocLine));
+		}
+		Lines.Add(TEXT(""));
+	}
+
+	// 判断是结构体还是类
+	bool bIsStruct = (Type->GetFlags() & asOBJ_VALUE) != 0;
+
+	if (bIsStruct)
+	{
+		Lines.Add(FString::Printf(TEXT("struct %s"), *TypeName));
+	}
+	else
+	{
+		// 获取父类名称
+		FString SuperName;
+		auto ASType = FAngelscriptType::GetByAngelscriptTypeName(TypeName);
+		if (ASType.IsValid())
+		{
+			UClass* ClassPtr = ASType->GetClass(FAngelscriptTypeUsage::DefaultUsage);
+			if (ClassPtr != nullptr)
+			{
+				UClass* SuperPtr = ClassPtr->GetSuperClass();
+				if (SuperPtr != nullptr)
+				{
+					SuperName = FAngelscriptType::GetBoundClassName(SuperPtr);
+				}
+			}
+		}
+
+		if (SuperName.Len() != 0)
+			Lines.Add(FString::Printf(TEXT("class %s : %s"), *TypeName, *SuperName));
+		else
+			Lines.Add(FString::Printf(TEXT("class %s"), *TypeName));
+	}
+
+	Lines.Add(TEXT("{"));
+
+	// 属性列表
+	TArray<std::pair<FString, FString>> Properties;
+	int32 PropertyCount = Type->GetPropertyCount();
+	for (int32 PropIndex = 0; PropIndex < PropertyCount; ++PropIndex)
+	{
+		const char* Name;
+		int PropTypeId;
+		int Offset;
+		Type->GetProperty(PropIndex, &Name, &PropTypeId, nullptr, nullptr, &Offset);
+		asCObjectProperty* ObjProp = ((asCObjectType*)Type)->properties[PropIndex];
+
+		// 跳过已弃用的属性
+#if WITH_EDITOR
+		if (ObjProp->isDeprecated)
+			continue;
+#endif
+
+		FString PropName = ANSI_TO_TCHAR(Name);
+		FString Decl = GetDecl(PropTypeId, Engine);
+
+		// 访问权限
+		FString Access = TEXT("public ");
+		if (ObjProp->isProtected)
+			Access = TEXT("protected ");
+		else if (!ObjProp->Writeable() && !ObjProp->Readable())
+		{
+			if (ObjProp->Editable())
+				Access = TEXT("protected ");
+		}
+
+		// 属性文档注释
+		const FString& PropDoc = FAngelscriptDocs::GetUnrealDocumentationForProperty(TypeId, Offset);
+
+		Properties.Add(std::make_pair(PropName, FString::Printf(TEXT("    %s%s %s;"), *Access, *Decl, *PropName)));
+
+		if (PropDoc.Len() != 0)
+		{
+			TArray<FString> DocLines;
+			PropDoc.ParseIntoArrayLines(DocLines);
+			for (const FString& DocLine : DocLines)
+			{
+				Lines.Add(FString::Printf(TEXT("    // %s"), *DocLine));
+			}
+		}
+
+		Lines.Add(Properties.Last().second);
+	}
+
+	// 属性和方法之间添加空行（仅对类）
+	if (Properties.Num() > 0 && !bIsStruct)
+		Lines.Add(TEXT(""));
+
+	// 方法列表
+	int32 MethodCount = Type->GetMethodCount();
+	for (int32 MethodIndex = 0; MethodIndex < MethodCount; ++MethodIndex)
+	{
+		auto* ScriptFunction = (asCScriptFunction*)Type->GetMethodByIndex(MethodIndex);
+		if (ScriptFunction == nullptr)
+			continue;
+
+		// 跳过已弃用的方法
+		if (ScriptFunction->traits.GetTrait(asTRAIT_DEPRECATED))
+			continue;
+
+		FString MethodName = ANSI_TO_TCHAR(ScriptFunction->GetName());
+		if (MethodName.StartsWith(TEXT("__")))
+			continue;
+
+		FString Signature = FormatMethodSignature(ScriptFunction, Engine);
+		if (Signature.IsEmpty())
+			continue;
+
+		// 访问权限
+		FString Access = TEXT("public ");
+		if (ScriptFunction->IsProtected())
+			Access = TEXT("protected ");
+
+		// 方法文档注释
+		const FString& FuncDoc = FAngelscriptDocs::GetUnrealDocumentation(ScriptFunction->GetId());
+		if (FuncDoc.Len() != 0)
+		{
+			TArray<FString> DocLines;
+			FuncDoc.ParseIntoArrayLines(DocLines);
+			for (const FString& DocLine : DocLines)
+			{
+				Lines.Add(FString::Printf(TEXT("    // %s"), *DocLine));
+			}
+		}
+
+		Lines.Add(FString::Printf(TEXT("    %s%s;"), *Access, *Signature));
+	}
+
+	Lines.Add(TEXT("};"));
+	Lines.Add(TEXT(""));
+
+	// 组装最终结果
+	FString Result;
+	for (const FString& Line : Lines)
+	{
+		Result += Line + LINE_TERMINATOR;
+	}
+
+	return Result;
+}
+
+/**
+ * 生成枚举类型的 .as 文件内容
+ */
+FString UAngelscriptSymbolExporter::GenerateEnumContent(asITypeInfo* EnumType, asIScriptEngine* Engine)
+{
+	if (EnumType == nullptr || Engine == nullptr)
+		return FString();
+
+	FString EnumName = ANSI_TO_TCHAR(EnumType->GetName());
+	TArray<FString> Lines;
+
+	int32 TypeId = EnumType->GetTypeId();
+
+	// 枚举文档注释
+	const FString& TypeDoc = FAngelscriptDocs::GetUnrealDocumentationForType(TypeId);
+	if (TypeDoc.Len() != 0)
+	{
+		TArray<FString> DocLines;
+		TypeDoc.ParseIntoArrayLines(DocLines);
+		for (const FString& DocLine : DocLines)
+		{
+			Lines.Add(FString::Printf(TEXT("// %s"), *DocLine));
+		}
+		Lines.Add(TEXT(""));
+	}
+
+	Lines.Add(FString::Printf(TEXT("enum %s"), *EnumName));
+	Lines.Add(TEXT("{"));
+
+	// 枚举值列表
+	int32 ValueCount = EnumType->GetEnumValueCount();
+	for (int32 i = 0; i < ValueCount; ++i)
+	{
+		int32 Value;
+		const char* ValueName = EnumType->GetEnumValueByIndex(i, &Value);
+		FString ValueNameStr = ANSI_TO_TCHAR(ValueName);
+
+		// 枚举值文档注释
+		FString Doc;
+#if WITH_EDITOR
+		UEnum* UnrealEnum = (UEnum*)EnumType->GetUserData();
+		if (UnrealEnum != nullptr)
+		{
+			int32 ValueIndex = UnrealEnum->GetIndexByValue(Value);
+			Doc = UnrealEnum->GetMetaData(TEXT("ToolTip"), ValueIndex);
+		}
+#endif
+
+		if (Doc.Len() != 0)
+		{
+			TArray<FString> DocLines;
+			Doc.ParseIntoArrayLines(DocLines);
+			for (const FString& DocLine : DocLines)
+			{
+				Lines.Add(FString::Printf(TEXT("    // %s"), *DocLine));
+			}
+		}
+
+		// 最后一个枚举值不加逗号
+		bool bIsLast = (i == ValueCount - 1);
+		if (bIsLast)
+			Lines.Add(FString::Printf(TEXT("    %s"), *ValueNameStr));
+		else
+			Lines.Add(FString::Printf(TEXT("    %s,"), *ValueNameStr));
+	}
+
+	Lines.Add(TEXT("};"));
+	Lines.Add(TEXT(""));
+
+	// 组装最终结果
+	FString Result;
+	for (const FString& Line : Lines)
+	{
+		Result += Line + LINE_TERMINATOR;
+	}
+
+	return Result;
+}
+
+/**
+ * 生成命名空间的 .as 文件内容（全局函数）
+ */
+FString UAngelscriptSymbolExporter::GenerateNamespaceContent(const FString& Namespace, asIScriptEngine* Engine)
+{
+	if (Engine == nullptr)
+		return FString();
+
+	TArray<FString> Lines;
+
+	// 命名空间声明
+	if (Namespace.Len() != 0)
+	{
+		Lines.Add(FString::Printf(TEXT("namespace %s"), *Namespace));
+		Lines.Add(TEXT("{"));
+	}
+
+	// 全局函数列表
+	int32 GlobalFuncCount = Engine->GetGlobalFunctionCount();
+	for (int32 FuncIndex = 0; FuncIndex < GlobalFuncCount; ++FuncIndex)
+	{
+		auto* Func = Engine->GetGlobalFunctionByIndex(FuncIndex);
+		FString FuncNamespace = ANSI_TO_TCHAR(Func->GetNamespace());
+
+		// 只处理当前命名空间的函数
+		if (FuncNamespace != Namespace)
+			continue;
+
+		FString FuncName = ANSI_TO_TCHAR(Func->GetName());
+		if (FuncName.StartsWith(TEXT("__")))
+			continue;
+
+		// 跳过已弃用的函数
+		if (((asCScriptFunction*)Func)->traits.GetTrait(asTRAIT_DEPRECATED))
+			continue;
+
+		FString Signature = FormatMethodSignature(Func, Engine);
+		if (Signature.IsEmpty())
+			continue;
+
+		// 函数文档注释
+		const FString& FuncDoc = FAngelscriptDocs::GetUnrealDocumentation(Func->GetId());
+		if (FuncDoc.Len() != 0)
+		{
+			TArray<FString> DocLines;
+			FuncDoc.ParseIntoArrayLines(DocLines);
+			for (const FString& DocLine : DocLines)
+			{
+				if (Namespace.Len() != 0)
+					Lines.Add(FString::Printf(TEXT("    // %s"), *DocLine));
+				else
+					Lines.Add(FString::Printf(TEXT("// %s"), *DocLine));
+			}
+		}
+
+		// 函数声明
+		if (Namespace.Len() != 0)
+			Lines.Add(FString::Printf(TEXT("    %s;"), *Signature));
+		else
+			Lines.Add(FString::Printf(TEXT("%s;"), *Signature));
+	}
+
+	// 命名空间结束
+	if (Namespace.Len() != 0)
+	{
+		Lines.Add(TEXT("}"));
+	}
+
+	Lines.Add(TEXT(""));
+
+	// 组装最终结果
+	FString Result;
+	for (const FString& Line : Lines)
+	{
+		Result += Line + LINE_TERMINATOR;
+	}
+
+	return Result;
+}
