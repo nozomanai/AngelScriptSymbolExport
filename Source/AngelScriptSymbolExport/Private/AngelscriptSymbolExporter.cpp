@@ -608,6 +608,74 @@ FString UAngelscriptSymbolExporter::FormatMethodSignature(asIScriptFunction* Fun
 	return Result;
 }
 
+FString UAngelscriptSymbolExporter::FormatConstructorSignature(asIScriptFunction* Func, asIScriptEngine* Engine, const FString& TypeName)
+{
+	if (Func == nullptr || Engine == nullptr)
+		return FString();
+
+	FString Result;
+
+	Result += TypeName;
+	Result += TEXT("(");
+
+	int32 ArgCount = Func->GetParamCount();
+	int32 HiddenParam = ((asCScriptFunction*)Func)->hiddenArgumentIndex;
+
+	bool bFirst = true;
+	for (int32 ArgIndex = 0; ArgIndex < ArgCount; ++ArgIndex)
+	{
+		if (ArgIndex == HiddenParam)
+			continue;
+
+		const char* ParamNameRaw;
+		const char* ParamDefaultRaw;
+		asDWORD ParamFlags;
+		int ParamType;
+
+		Func->GetParam(ArgIndex, &ParamType, &ParamFlags, &ParamNameRaw, &ParamDefaultRaw);
+
+		if (ParamNameRaw != nullptr && ParamNameRaw[0] == '_' && ParamNameRaw[1] == '_')
+			continue;
+
+		if (!bFirst)
+			Result += TEXT(", ");
+
+		FString Decl = GetDecl(ParamType, Engine, &ParamFlags);
+
+		asCObjectType* ObjType = ((asCScriptFunction*)Func)->objectType;
+		if ((ParamFlags & (asTM_INOUTREF | asTM_CONST)) == (asTM_INREF | asTM_CONST) 
+			&& ObjType != nullptr 
+			&& ObjType->templateSubTypes.GetLength() == 0)
+		{
+			Decl = TEXT("const ") + Decl + TEXT("&in");
+		}
+
+		Result += Decl;
+
+		if (ParamNameRaw != nullptr)
+		{
+			Result += TEXT(" ");
+			Result += ANSI_TO_TCHAR(ParamNameRaw);
+		}
+
+		if (ParamDefaultRaw != nullptr)
+		{
+			FString ParamDefault = ANSI_TO_TCHAR(ParamDefaultRaw);
+			if (ParamDefault.Len() != 0)
+			{
+				Result += TEXT(" = ");
+				Result += ParamDefault;
+			}
+		}
+
+		bFirst = false;
+	}
+
+	Result += TEXT(")");
+
+	return Result;
+}
+
 /**
  * 生成类型的 .as 文件内容
  * 生成类或结构体的完整定义，包括文档注释、继承关系、属性、方法
@@ -636,7 +704,7 @@ FString UAngelscriptSymbolExporter::GenerateTypeContent(asITypeInfo* Type, asISc
 	}
 
 	// 判断是结构体还是类
-	bool bIsStruct = (Type->GetFlags() & asOBJ_VALUE) != 0;
+	const bool bIsStruct = (Type->GetFlags() & asOBJ_VALUE) != 0;
 
 	if (bIsStruct)
 	{
@@ -731,6 +799,47 @@ FString UAngelscriptSymbolExporter::GenerateTypeContent(asITypeInfo* Type, asISc
 	// 属性和方法之间添加空行（仅对类）
 	if (Properties.Num() > 0 && !bIsStruct)
 		Lines.Add(TEXT(""));
+
+	// 构造函数列表（仅结构体）
+	if (bIsStruct)
+	{
+		int32 BehCount = Type->GetBehaviourCount();
+		for (int32 BehIndex = 0; BehIndex < BehCount; ++BehIndex)
+		{
+			asEBehaviours BehType;
+			auto* ScriptFunction = (asCScriptFunction*)Type->GetBehaviourByIndex(BehIndex, &BehType);
+			if (ScriptFunction == nullptr)
+				continue;
+
+			if (ScriptFunction->traits.GetTrait(asTRAIT_DEPRECATED))
+				continue;
+
+			if (BehType != asEBehaviours::asBEHAVE_CONSTRUCT)
+				continue;
+
+			FString Signature = FormatConstructorSignature(ScriptFunction, Engine, TypeName);
+			if (Signature.IsEmpty())
+				continue;
+
+			FString Access = TEXT("public ");
+
+			const FString& FuncDoc = FAngelscriptDocs::GetUnrealDocumentation(ScriptFunction->GetId());
+			if (FuncDoc.Len() != 0)
+			{
+				TArray<FString> DocLines;
+				FuncDoc.ParseIntoArrayLines(DocLines);
+				for (const FString& DocLine : DocLines)
+				{
+					Lines.Add(FString::Printf(TEXT("    // %s"), *DocLine));
+				}
+			}
+
+			Lines.Add(FString::Printf(TEXT("    %s%s;"), *Access, *Signature));
+		}
+
+		if (BehCount > 0)
+			Lines.Add(TEXT(""));
+	}
 
 	// 方法列表
 	int32 MethodCount = Type->GetMethodCount();

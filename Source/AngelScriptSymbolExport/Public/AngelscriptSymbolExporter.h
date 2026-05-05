@@ -177,6 +177,15 @@ private:
 	static FString FormatMethodSignature(asIScriptFunction* Func, asIScriptEngine* Engine);
 
 	/**
+	 * 格式化构造函数签名
+	 * @param Func Angelscript 函数信息
+	 * @param Engine Angelscript 引擎
+	 * @param TypeName 类型名称（作为构造函数名）
+	 * @return 构造函数签名字符串，例如 "FVector(float X, float Y, float Z)"
+	 */
+	static FString FormatConstructorSignature(asIScriptFunction* Func, asIScriptEngine* Engine, const FString& TypeName);
+
+	/**
 	 * 预处理所有委托类型，缓存签名信息
 	 * @param Engine Angelscript 引擎
 	 */
