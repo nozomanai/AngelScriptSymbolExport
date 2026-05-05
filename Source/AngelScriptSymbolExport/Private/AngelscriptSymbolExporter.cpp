@@ -22,6 +22,9 @@
 
 DEFINE_LOG_CATEGORY_STATIC(LogAngelscriptExporter, Log, All);
 
+/** 委托签名缓存 */
+TMap<FString, FDelegateSignature> UAngelscriptSymbolExporter::DelegateSignatureCache;
+
 /** 内置类型到头文件路径的映射表 */
 static TMap<FString, FString> G_BuiltinTypeHeaderMap;
 
@@ -69,6 +72,9 @@ FAngelscriptExportResult UAngelscriptSymbolExporter::ExportSymbols(const FString
 	}
 
 	double StartTime = FPlatformTime::Seconds();
+
+	// 预处理：缓存所有委托类型的签名
+	CacheDelegateSignatures(ScriptEngine);
 
 	// 按 cppHeader 分组存储内容
 	TMap<FString, FString> ContentByHeader;
@@ -589,6 +595,18 @@ FString UAngelscriptSymbolExporter::GenerateTypeContent(asITypeInfo* Type, asISc
 				Access = TEXT("protected ");
 		}
 
+		// 检查属性类型是否是委托类型，添加签名注释
+		asITypeInfo* PropTypeInfo = Engine->GetTypeInfoById(PropTypeId);
+		if (PropTypeInfo != nullptr)
+		{
+			FString PropTypeName = ANSI_TO_TCHAR(PropTypeInfo->GetName());
+			FString DelegateComment = FormatDelegateSignatureComment(PropTypeName);
+			if (!DelegateComment.IsEmpty())
+			{
+				Lines.Add(FString::Printf(TEXT("    %s"), *DelegateComment));
+			}
+		}
+
 		// 属性文档注释
 		const FString& PropDoc = FAngelscriptDocs::GetUnrealDocumentationForProperty(TypeId, Offset);
 
@@ -648,6 +666,37 @@ FString UAngelscriptSymbolExporter::GenerateTypeContent(asITypeInfo* Type, asISc
 			}
 		}
 
+		// 检查方法参数是否是委托类型，添加签名注释
+		int32 ArgCount = ScriptFunction->GetParamCount();
+		int32 HiddenParam = ((asCScriptFunction*)ScriptFunction)->hiddenArgumentIndex;
+		for (int32 ArgIndex = 0; ArgIndex < ArgCount; ++ArgIndex)
+		{
+			if (ArgIndex == HiddenParam)
+				continue;
+
+			const char* ParamNameRaw;
+			const char* ParamDefaultRaw;
+			asDWORD ParamFlags;
+			int ParamType;
+
+			ScriptFunction->GetParam(ArgIndex, &ParamType, &ParamFlags, &ParamNameRaw, &ParamDefaultRaw);
+
+			if (ParamNameRaw != nullptr && ParamNameRaw[0] == '_' && ParamNameRaw[1] == '_')
+				continue;
+
+			asITypeInfo* ParamTypeInfo = Engine->GetTypeInfoById(ParamType);
+			if (ParamTypeInfo != nullptr)
+			{
+				FString ParamTypeName = ANSI_TO_TCHAR(ParamTypeInfo->GetName());
+				FString DelegateComment = FormatDelegateSignatureComment(ParamTypeName);
+				if (!DelegateComment.IsEmpty())
+				{
+					FString ParamName = ParamNameRaw ? ANSI_TO_TCHAR(ParamNameRaw) : TEXT("");
+					Lines.Add(FString::Printf(TEXT("    // Param '%s': %s"), *ParamName, *DelegateComment.Mid(3)));
+				}
+			}
+		}
+
 		Lines.Add(FString::Printf(TEXT("    %s%s;"), *Access, *Signature));
 	}
 
@@ -662,6 +711,123 @@ FString UAngelscriptSymbolExporter::GenerateTypeContent(asITypeInfo* Type, asISc
 	}
 
 	return Result;
+}
+
+void UAngelscriptSymbolExporter::CacheDelegateSignatures(asIScriptEngine* Engine)
+{
+	if (Engine == nullptr)
+		return;
+
+	DelegateSignatureCache.Empty();
+
+	int32 TypeCount = Engine->GetObjectTypeCount();
+	for (int32 TypeIndex = 0; TypeIndex < TypeCount; ++TypeIndex)
+	{
+		asITypeInfo* Type = Engine->GetObjectTypeByIndex(TypeIndex);
+		if (Type == nullptr)
+			continue;
+
+		FString TypeName = ANSI_TO_TCHAR(Type->GetName());
+		if (TypeName.IsEmpty())
+			continue;
+
+		bool bIsEvent = IsEventType(Type);
+		bool bIsDelegate = IsDelegateType(Type);
+
+		if (!bIsEvent && !bIsDelegate)
+			continue;
+
+		asIScriptFunction* SignatureMethod = nullptr;
+		if (bIsEvent)
+		{
+			SignatureMethod = Type->GetMethodByName("Broadcast");
+		}
+		else if (bIsDelegate)
+		{
+			SignatureMethod = Type->GetMethodByName("ExecuteIfBound");
+		}
+
+		if (SignatureMethod == nullptr)
+			continue;
+
+		FDelegateSignature Sig = ExtractDelegateSignature(SignatureMethod, Engine);
+		Sig.bIsEvent = bIsEvent;
+		Sig.bIsDelegate = bIsDelegate;
+
+		DelegateSignatureCache.Add(TypeName, Sig);
+	}
+}
+
+FDelegateSignature UAngelscriptSymbolExporter::ExtractDelegateSignature(asIScriptFunction* Func, asIScriptEngine* Engine)
+{
+	FDelegateSignature Result;
+
+	if (Func == nullptr || Engine == nullptr)
+		return Result;
+
+	asDWORD ReturnFlags;
+	Result.ReturnType = GetDecl(Func->GetReturnTypeId(&ReturnFlags), Engine, &ReturnFlags);
+
+	int32 ArgCount = Func->GetParamCount();
+	int32 HiddenParam = ((asCScriptFunction*)Func)->hiddenArgumentIndex;
+
+	for (int32 ArgIndex = 0; ArgIndex < ArgCount; ++ArgIndex)
+	{
+		if (ArgIndex == HiddenParam)
+			continue;
+
+		const char* ParamNameRaw;
+		const char* ParamDefaultRaw;
+		asDWORD ParamFlags;
+		int ParamType;
+
+		Func->GetParam(ArgIndex, &ParamType, &ParamFlags, &ParamNameRaw, &ParamDefaultRaw);
+
+		if (ParamNameRaw != nullptr && ParamNameRaw[0] == '_' && ParamNameRaw[1] == '_')
+			continue;
+
+		FDelegateParamInfo ParamInfo;
+		ParamInfo.TypeName = GetDecl(ParamType, Engine, &ParamFlags);
+
+		if (ParamNameRaw != nullptr)
+			ParamInfo.Name = ANSI_TO_TCHAR(ParamNameRaw);
+		else
+			ParamInfo.Name = FString::Printf(TEXT("Param%d"), ArgIndex);
+
+		Result.Params.Add(ParamInfo);
+	}
+
+	return Result;
+}
+
+FString UAngelscriptSymbolExporter::FormatDelegateSignatureComment(const FString& TypeName)
+{
+	const FDelegateSignature* Sig = DelegateSignatureCache.Find(TypeName);
+	if (Sig == nullptr)
+		return FString();
+
+	FString Tag;
+	if (Sig->bIsEvent)
+		Tag = TEXT("[Event]");
+	else if (Sig->bIsDelegate)
+		Tag = TEXT("[Delegate]");
+	else
+		return FString();
+
+	FString Params;
+	for (int32 i = 0; i < Sig->Params.Num(); ++i)
+	{
+		if (i > 0)
+			Params += TEXT(", ");
+		Params += Sig->Params[i].TypeName;
+		if (!Sig->Params[i].Name.IsEmpty())
+		{
+			Params += TEXT(" ");
+			Params += Sig->Params[i].Name;
+		}
+	}
+
+	return FString::Printf(TEXT("// %s %s(%s)"), *Tag, *Sig->ReturnType, *Params);
 }
 
 /**

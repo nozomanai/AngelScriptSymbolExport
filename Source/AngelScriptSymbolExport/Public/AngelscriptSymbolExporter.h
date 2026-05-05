@@ -12,6 +12,27 @@ class asIScriptFunction;
 class asIScriptEngine;
 
 /**
+ * 委托参数信息
+ */
+struct FDelegateParamInfo
+{
+	FString Name;
+	FString TypeName;
+};
+
+/**
+ * 委托签名信息
+ * 用于缓存委托类型的签名，以便在属性/参数上方添加签名注释
+ */
+struct FDelegateSignature
+{
+	bool bIsEvent = false;
+	bool bIsDelegate = false;
+	FString ReturnType;
+	TArray<FDelegateParamInfo> Params;
+};
+
+/**
  * 符号导出结果结构体
  * 用于存储导出操作的统计信息和错误
  */
@@ -146,4 +167,28 @@ private:
 	 * @return 方法签名字符串，例如 "void Foo(int32 A, FString B)"
 	 */
 	static FString FormatMethodSignature(asIScriptFunction* Func, asIScriptEngine* Engine);
+
+	/**
+	 * 预处理所有委托类型，缓存签名信息
+	 * @param Engine Angelscript 引擎
+	 */
+	static void CacheDelegateSignatures(asIScriptEngine* Engine);
+
+	/**
+	 * 从签名方法提取委托签名信息
+	 * @param Func 签名方法（Broadcast 或 ExecuteIfBound）
+	 * @param Engine Angelscript 引擎
+	 * @return 委托签名信息
+	 */
+	static FDelegateSignature ExtractDelegateSignature(asIScriptFunction* Func, asIScriptEngine* Engine);
+
+	/**
+	 * 生成委托签名注释行
+	 * @param TypeName 委托类型名称
+	 * @return 签名注释行，如 "// [Event] void Broadcast(int32 Count)"
+	 */
+	static FString FormatDelegateSignatureComment(const FString& TypeName);
+
+	/** 委托签名缓存：类型名 -> 签名信息 */
+	static TMap<FString, FDelegateSignature> DelegateSignatureCache;
 };
