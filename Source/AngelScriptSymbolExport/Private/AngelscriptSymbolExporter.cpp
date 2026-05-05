@@ -239,25 +239,35 @@ FAngelscriptExportResult UAngelscriptSymbolExporter::ExportSymbols(const FString
 	}
 
 	// 按命名空间分组全局函数
-	TMap<FString, TArray<asIScriptFunction*>> FunctionsByNamespace;
+	TSet<FString> AllNamespaces;
 
 	int32 GlobalFuncCount = ScriptEngine->GetGlobalFunctionCount();
 	for (int32 FuncIndex = 0; FuncIndex < GlobalFuncCount; ++FuncIndex)
 	{
 		auto* Func = ScriptEngine->GetGlobalFunctionByIndex(FuncIndex);
 		FString Namespace = ANSI_TO_TCHAR(Func->GetNamespace());
-		FunctionsByNamespace.FindOrAdd(Namespace).Add(Func);
+		AllNamespaces.Add(Namespace);
+	}
+
+	int32 GlobalVarCount = ScriptEngine->registeredGlobalProps.GetLength();
+	for (int32 VarIndex = 0; VarIndex < GlobalVarCount; ++VarIndex)
+	{
+		asCGlobalProperty* GlobalProp = ScriptEngine->registeredGlobalProps[VarIndex];
+		if (GlobalProp == nullptr)
+			continue;
+		FString Namespace = ANSI_TO_TCHAR(GlobalProp->nameSpace->GetName());
+		AllNamespaces.Add(Namespace);
 	}
 
 	// 生成每个命名空间的内容
-	for (auto& Pair : FunctionsByNamespace)
+	for (const FString& Namespace : AllNamespaces)
 	{
-		FString Content = GenerateNamespaceContent(Pair.Key, ScriptEngine);
+		FString Content = GenerateNamespaceContent(Namespace, ScriptEngine);
 		if (Content.IsEmpty())
 			continue;
 
 		// 检查命名空间是否匹配到已导出的类型
-		FString* MatchedHeader = TypeNameToHeader.Find(Pair.Key);
+		FString* MatchedHeader = TypeNameToHeader.Find(Namespace);
 		if (MatchedHeader != nullptr)
 		{
 			// 匹配成功，追加到该类型所在文件的末尾
@@ -267,7 +277,7 @@ FAngelscriptExportResult UAngelscriptSymbolExporter::ExportSymbols(const FString
 		else
 		{
 			// 匹配失败，使用虚拟头文件路径单独成文件
-			FString VirtualHeader = FString::Printf(TEXT("Namespace/%s.h"), *Pair.Key);
+			FString VirtualHeader = FString::Printf(TEXT("Namespace/%s.h"), *Namespace);
 			FString& ExistingContent = ContentByHeader.FindOrAdd(VirtualHeader);
 			ExistingContent += Content;
 		}
