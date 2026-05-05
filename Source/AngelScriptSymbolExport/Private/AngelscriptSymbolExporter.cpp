@@ -4,6 +4,7 @@
 #include "AngelscriptType.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/App.h"
 #include "HAL/PlatformFileManager.h"
 
 #if WITH_EDITOR
@@ -331,16 +332,47 @@ FString UAngelscriptSymbolExporter::CalculateExportPath(const FString& CppHeader
 {
 	FString Normalized = CppHeader;
 
-	// 统一路径分隔符
 	Normalized.ReplaceInline(TEXT("\\"), TEXT("/"));
 
-	// 去掉 '../' 前缀
 	while (Normalized.StartsWith(TEXT("../")))
 	{
 		Normalized.RemoveAt(0, 3);
 	}
 
-	// 替换扩展名
+	if (Normalized.StartsWith(TEXT("Engine/")))
+	{
+		// 引擎代码，保持当前逻辑
+	}
+	else
+	{
+		int32 SourceIndex = Normalized.Find(TEXT("/Source/"), ESearchCase::IgnoreCase);
+		int32 PluginsIndex = Normalized.Find(TEXT("/Plugins/"), ESearchCase::IgnoreCase);
+
+		int32 TargetIndex = INDEX_NONE;
+		if (SourceIndex != INDEX_NONE && PluginsIndex != INDEX_NONE)
+		{
+			TargetIndex = FMath::Min(SourceIndex, PluginsIndex);
+		}
+		else if (SourceIndex != INDEX_NONE)
+		{
+			TargetIndex = SourceIndex;
+		}
+		else if (PluginsIndex != INDEX_NONE)
+		{
+			TargetIndex = PluginsIndex;
+		}
+
+		if (TargetIndex != INDEX_NONE)
+		{
+			FString BeforeSource = Normalized.Left(TargetIndex);
+			int32 LastSlashIndex;
+			if (BeforeSource.FindLastChar('/', LastSlashIndex))
+			{
+				Normalized = Normalized.RightChop(LastSlashIndex + 1);
+			}
+		}
+	}
+
 	if (Normalized.EndsWith(TEXT(".h")))
 	{
 		Normalized.LeftChopInline(2);
