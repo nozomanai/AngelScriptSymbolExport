@@ -162,17 +162,16 @@ FAngelscriptExportResult UAngelscriptSymbolExporter::ExportSymbols(const FString
 
 		// 获取类型的 C++ 头文件路径
 		FString CppHeader = GetCppHeaderForType(ScriptType);
+		
+		// 无头文件的非事件和委托，统一导出到特定目录
 		if (CppHeader.IsEmpty())
 		{
-			// 尝试从内置类型映射表中查找
-			const TMap<FString, FString>& BuiltinMap = GetBuiltinTypeHeaderMap();
-			const FString* BuiltinHeader = BuiltinMap.Find(TypeName);
-			if (BuiltinHeader != nullptr)
+			if (!IsEventType(ScriptType) && !IsDelegateType(ScriptType))
 			{
-				CppHeader = *BuiltinHeader;
+				CppHeader = "Bindings/" + TypeName + ".h";
 			}
 		}
-
+		
 		// 无法获取头文件路径，跳过该类型
 		if (CppHeader.IsEmpty())
 		{
@@ -214,6 +213,13 @@ FAngelscriptExportResult UAngelscriptSymbolExporter::ExportSymbols(const FString
 
 		// 获取枚举的 C++ 头文件路径
 		FString CppHeader = GetCppHeaderForEnum(EnumType);
+
+		// 无头文件的枚举，统一导出到特定目录
+		if (CppHeader.IsEmpty() && IsEnumType(EnumType))
+		{
+			CppHeader = "Bindings/" + EnumName + ".h";
+		}
+		
 		if (CppHeader.IsEmpty())
 		{
 			Result.SkippedCount++;
@@ -457,6 +463,13 @@ bool UAngelscriptSymbolExporter::IsDelegateType(asITypeInfo* Type)
 	if (Type == nullptr)
 		return false;
 	return Type->GetMethodByName("ExecuteIfBound") != nullptr;
+}
+
+bool UAngelscriptSymbolExporter::IsEnumType(asITypeInfo* Type)
+{
+	if (Type == nullptr)
+		return false;
+	return (Type->GetFlags() & asOBJ_ENUM) != 0;
 }
 
 /**

@@ -152,6 +152,14 @@ private:
 	static bool IsDelegateType(asITypeInfo* Type);
 
 	/**
+	 * 判断类型是否是枚举类型
+	 * 通过检查 asOBJ_ENUM 标志位来判断
+	 * @param Type Angelscript 类型信息
+	 * @return true 表示是枚举类型
+	 */
+	static bool IsEnumType(asITypeInfo* Type);
+
+	/**
 	 * 获取类型声明字符串
 	 * @param TypeId 类型 ID
 	 * @param Engine Angelscript 引擎
