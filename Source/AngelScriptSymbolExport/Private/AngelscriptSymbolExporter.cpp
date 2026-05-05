@@ -19,6 +19,7 @@
 #include "as_scriptfunction.h"
 #include "as_objecttype.h"
 #include "as_scriptengine.h"
+#include "as_property.h"
 #include "EndAngelscriptHeaders.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogAngelscriptExporter, Log, All);
@@ -266,7 +267,7 @@ FAngelscriptExportResult UAngelscriptSymbolExporter::ExportSymbols(const FString
 		else
 		{
 			// 匹配失败，使用虚拟头文件路径单独成文件
-			FString VirtualHeader = FString::Printf(TEXT("../../../Engine/Source/Runtime/Engine/Classes/GlobalFunctions/%s.h"), *Pair.Key);
+			FString VirtualHeader = FString::Printf(TEXT("Namespace/%s.h"), *Pair.Key);
 			FString& ExistingContent = ContentByHeader.FindOrAdd(VirtualHeader);
 			ExistingContent += Content;
 		}
@@ -1129,16 +1130,61 @@ FString UAngelscriptSymbolExporter::GenerateNamespaceContent(const FString& Name
 	if (Engine == nullptr)
 		return FString();
 
+	asCScriptEngine* ScriptEngine = (asCScriptEngine*)Engine;
+
 	TArray<FString> Lines;
 
-	// 命名空间声明
 	if (Namespace.Len() != 0)
 	{
 		Lines.Add(FString::Printf(TEXT("namespace %s"), *Namespace));
 		Lines.Add(TEXT("{"));
 	}
 
-	// 全局函数列表
+	int32 GlobalVarCount = ScriptEngine->registeredGlobalProps.GetLength();
+	for (int32 VarIndex = 0; VarIndex < GlobalVarCount; ++VarIndex)
+	{
+		asCGlobalProperty* GlobalProp = ScriptEngine->registeredGlobalProps[VarIndex];
+		if (GlobalProp == nullptr)
+			continue;
+
+		FString VarNamespace = ANSI_TO_TCHAR(GlobalProp->nameSpace->GetName());
+		if (VarNamespace != Namespace)
+			continue;
+
+		FString VarName = ANSI_TO_TCHAR(GlobalProp->name.AddressOf());
+		if (VarName.IsEmpty() || VarName[0] == '_')
+			continue;
+
+		FString Decl = GetDecl(ScriptEngine->GetTypeIdFromDataType(GlobalProp->type), Engine);
+		if (Decl.IsEmpty())
+			continue;
+
+		const FString& VarDoc = FAngelscriptDocs::GetDocumentationForGlobalVariable(GlobalProp->id);
+		if (VarDoc.Len() != 0)
+		{
+			TArray<FString> DocLines;
+			VarDoc.ParseIntoArrayLines(DocLines);
+			for (const FString& DocLine : DocLines)
+			{
+				if (Namespace.Len() != 0)
+					Lines.Add(FString::Printf(TEXT("    // %s"), *DocLine));
+				else
+					Lines.Add(FString::Printf(TEXT("// %s"), *DocLine));
+			}
+		}
+
+		FString VarDecl;
+		if (GlobalProp->type.IsReadOnly())
+			VarDecl = FString::Printf(TEXT("const %s %s"), *Decl, *VarName);
+		else
+			VarDecl = FString::Printf(TEXT("%s %s"), *Decl, *VarName);
+
+		if (Namespace.Len() != 0)
+			Lines.Add(FString::Printf(TEXT("    %s;"), *VarDecl));
+		else
+			Lines.Add(FString::Printf(TEXT("%s;"), *VarDecl));
+	}
+
 	int32 GlobalFuncCount = Engine->GetGlobalFunctionCount();
 	for (int32 FuncIndex = 0; FuncIndex < GlobalFuncCount; ++FuncIndex)
 	{
