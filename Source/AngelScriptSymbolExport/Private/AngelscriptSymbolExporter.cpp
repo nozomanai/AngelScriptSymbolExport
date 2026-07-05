@@ -187,6 +187,14 @@ FAngelscriptExportResult UAngelscriptSymbolExporter::ExportSymbols(const FString
 			continue;
 		}
 
+		// 如果头文件路径包含 Private 目录，跳过该类型的导出
+		if (CppHeader.Replace(TEXT("\\"), TEXT("/")).Contains(TEXT("/Private/")))
+		{
+			Result.SkippedCount++;
+			Result.SkippedSymbols.Add(FString::Printf(TEXT("%s (private header)"), *TypeName));
+			continue;
+		}
+
 		// 记录类型名到头文件的映射（用于 MixIn 全局函数）
 		TypeNameToHeader.Add(TypeName, CppHeader);
 
@@ -214,6 +222,14 @@ FAngelscriptExportResult UAngelscriptSymbolExporter::ExportSymbols(const FString
 
 		// 获取枚举的 C++ 头文件路径
 		FString CppHeader = GetCppHeaderForEnum(EnumType);
+
+		// 如果头文件路径包含 Private 目录，跳过该类型的导出
+		if (CppHeader.Replace(TEXT("\\"), TEXT("/")).Contains(TEXT("/Private/")))
+		{
+			Result.SkippedCount++;
+			Result.SkippedSymbols.Add(FString::Printf(TEXT("%s (private header)"), *EnumName));
+			continue;
+		}
 
 		// 无头文件的枚举，统一导出到特定目录
 		if (CppHeader.IsEmpty() && IsEnumType(EnumType))
@@ -287,6 +303,10 @@ FAngelscriptExportResult UAngelscriptSymbolExporter::ExportSymbols(const FString
 	// 写入所有文件
 	for (auto& Pair : ContentByHeader)
 	{
+		// 跳过内容为空或仅包含空白字符的文件
+		if (Pair.Value.TrimStartAndEnd().IsEmpty())
+			continue;
+
 		FString ExportPath = CalculateExportPath(Pair.Key, ExportBasePath);
 
 		// 确保目录存在
@@ -690,6 +710,7 @@ FString UAngelscriptSymbolExporter::FormatConstructorSignature(asIScriptFunction
 /**
  * 生成类型的 .as 文件内容
  * 生成类或结构体的完整定义，包括文档注释、继承关系、属性、方法
+ * 如果类/结构体正文为空（无属性、方法、构造函数），则返回空字符串
  */
 FString UAngelscriptSymbolExporter::GenerateTypeContent(asITypeInfo* Type, asIScriptEngine* Engine)
 {
@@ -745,10 +766,8 @@ FString UAngelscriptSymbolExporter::GenerateTypeContent(asITypeInfo* Type, asISc
 			Lines.Add(FString::Printf(TEXT("class %s"), *TypeName));
 	}
 
-	Lines.Add(TEXT("{"));
-
 	// 属性列表
-	TArray<std::pair<FString, FString>> Properties;
+	TArray<FString> PropertyLines;
 	int32 PropertyCount = Type->GetPropertyCount();
 	for (int32 PropIndex = 0; PropIndex < PropertyCount; ++PropIndex)
 	{
@@ -785,14 +804,14 @@ FString UAngelscriptSymbolExporter::GenerateTypeContent(asITypeInfo* Type, asISc
 			FString DelegateComment = FormatDelegateSignatureComment(PropTypeName);
 			if (!DelegateComment.IsEmpty())
 			{
-				Lines.Add(FString::Printf(TEXT("    %s"), *DelegateComment));
+				PropertyLines.Add(FString::Printf(TEXT("    %s"), *DelegateComment));
 			}
 		}
 
 		// 属性文档注释
 		const FString& PropDoc = FAngelscriptDocs::GetUnrealDocumentationForProperty(TypeId, Offset);
 
-		Properties.Add(std::make_pair(PropName, FString::Printf(TEXT("    %s%s %s;"), *Access, *Decl, *PropName)));
+		FString PropDecl = FString::Printf(TEXT("    %s%s %s;"), *Access, *Decl, *PropName);
 
 		if (PropDoc.Len() != 0)
 		{
@@ -800,21 +819,19 @@ FString UAngelscriptSymbolExporter::GenerateTypeContent(asITypeInfo* Type, asISc
 			PropDoc.ParseIntoArrayLines(DocLines);
 			for (const FString& DocLine : DocLines)
 			{
-				Lines.Add(FString::Printf(TEXT("    // %s"), *DocLine));
+				PropertyLines.Add(FString::Printf(TEXT("    // %s"), *DocLine));
 			}
 		}
 
-		Lines.Add(Properties.Last().second);
+		PropertyLines.Add(PropDecl);
 	}
 
-	// 属性和方法之间添加空行（仅对类）
-	if (Properties.Num() > 0 && !bIsStruct)
-		Lines.Add(TEXT(""));
-
 	// 构造函数列表（仅结构体）
+	TArray<FString> ConstructorLines;
+	int32 BehCount = 0;
 	if (bIsStruct)
 	{
-		int32 BehCount = Type->GetBehaviourCount();
+		BehCount = Type->GetBehaviourCount();
 		for (int32 BehIndex = 0; BehIndex < BehCount; ++BehIndex)
 		{
 			asEBehaviours BehType;
@@ -841,18 +858,16 @@ FString UAngelscriptSymbolExporter::GenerateTypeContent(asITypeInfo* Type, asISc
 				FuncDoc.ParseIntoArrayLines(DocLines);
 				for (const FString& DocLine : DocLines)
 				{
-					Lines.Add(FString::Printf(TEXT("    // %s"), *DocLine));
+					ConstructorLines.Add(FString::Printf(TEXT("    // %s"), *DocLine));
 				}
 			}
 
-			Lines.Add(FString::Printf(TEXT("    %s%s;"), *Access, *Signature));
+			ConstructorLines.Add(FString::Printf(TEXT("    %s%s;"), *Access, *Signature));
 		}
-
-		if (BehCount > 0)
-			Lines.Add(TEXT(""));
 	}
 
 	// 方法列表
+	TArray<FString> MethodLines;
 	int32 MethodCount = Type->GetMethodCount();
 	for (int32 MethodIndex = 0; MethodIndex < MethodCount; ++MethodIndex)
 	{
@@ -885,7 +900,7 @@ FString UAngelscriptSymbolExporter::GenerateTypeContent(asITypeInfo* Type, asISc
 			FuncDoc.ParseIntoArrayLines(DocLines);
 			for (const FString& DocLine : DocLines)
 			{
-				Lines.Add(FString::Printf(TEXT("    // %s"), *DocLine));
+				MethodLines.Add(FString::Printf(TEXT("    // %s"), *DocLine));
 			}
 		}
 
@@ -915,14 +930,35 @@ FString UAngelscriptSymbolExporter::GenerateTypeContent(asITypeInfo* Type, asISc
 				if (!DelegateComment.IsEmpty())
 				{
 					FString ParamName = ParamNameRaw ? ANSI_TO_TCHAR(ParamNameRaw) : TEXT("");
-					Lines.Add(FString::Printf(TEXT("    // Param '%s': %s"), *ParamName, *DelegateComment.Mid(3)));
+					MethodLines.Add(FString::Printf(TEXT("    // Param '%s': %s"), *ParamName, *DelegateComment.Mid(3)));
 				}
 			}
 		}
 
-		Lines.Add(FString::Printf(TEXT("    %s%s;"), *Access, *Signature));
+		MethodLines.Add(FString::Printf(TEXT("    %s%s;"), *Access, *Signature));
 	}
 
+	// 组装类/结构体正文
+	TArray<FString> BodyLines;
+	BodyLines.Append(PropertyLines);
+	if (bIsStruct)
+	{
+		BodyLines.Append(ConstructorLines);
+		if (BehCount > 0)
+			BodyLines.Add(TEXT(""));
+	}
+	else if (PropertyLines.Num() > 0 && MethodLines.Num() > 0)
+	{
+		BodyLines.Add(TEXT(""));
+	}
+	BodyLines.Append(MethodLines);
+
+	// 如果正文为空，则不导出该类型
+	if (BodyLines.Num() == 0)
+		return FString();
+
+	Lines.Add(TEXT("{"));
+	Lines.Append(BodyLines);
 	Lines.Add(TEXT("};"));
 	Lines.Add(TEXT(""));
 
@@ -1134,6 +1170,7 @@ FString UAngelscriptSymbolExporter::GenerateEnumContent(asITypeInfo* EnumType, a
 
 /**
  * 生成命名空间的 .as 文件内容（全局函数）
+ * 如果命名空间只包含 StaticClass()，则返回空字符串
  */
 FString UAngelscriptSymbolExporter::GenerateNamespaceContent(const FString& Namespace, asIScriptEngine* Engine)
 {
@@ -1142,13 +1179,10 @@ FString UAngelscriptSymbolExporter::GenerateNamespaceContent(const FString& Name
 
 	asCScriptEngine* ScriptEngine = (asCScriptEngine*)Engine;
 
-	TArray<FString> Lines;
-
-	if (Namespace.Len() != 0)
-	{
-		Lines.Add(FString::Printf(TEXT("namespace %s"), *Namespace));
-		Lines.Add(TEXT("{"));
-	}
+	// 收集命名空间正文
+	TArray<FString> BodyLines;
+	bool bHasGlobalVars = false;
+	bool bHasNonStaticClassFunc = false;
 
 	int32 GlobalVarCount = ScriptEngine->registeredGlobalProps.GetLength();
 	for (int32 VarIndex = 0; VarIndex < GlobalVarCount; ++VarIndex)
@@ -1177,9 +1211,9 @@ FString UAngelscriptSymbolExporter::GenerateNamespaceContent(const FString& Name
 			for (const FString& DocLine : DocLines)
 			{
 				if (Namespace.Len() != 0)
-					Lines.Add(FString::Printf(TEXT("    // %s"), *DocLine));
+					BodyLines.Add(FString::Printf(TEXT("    // %s"), *DocLine));
 				else
-					Lines.Add(FString::Printf(TEXT("// %s"), *DocLine));
+					BodyLines.Add(FString::Printf(TEXT("// %s"), *DocLine));
 			}
 		}
 
@@ -1190,9 +1224,11 @@ FString UAngelscriptSymbolExporter::GenerateNamespaceContent(const FString& Name
 			VarDecl = FString::Printf(TEXT("%s %s"), *Decl, *VarName);
 
 		if (Namespace.Len() != 0)
-			Lines.Add(FString::Printf(TEXT("    %s;"), *VarDecl));
+			BodyLines.Add(FString::Printf(TEXT("    %s;"), *VarDecl));
 		else
-			Lines.Add(FString::Printf(TEXT("%s;"), *VarDecl));
+			BodyLines.Add(FString::Printf(TEXT("%s;"), *VarDecl));
+
+		bHasGlobalVars = true;
 	}
 
 	int32 GlobalFuncCount = Engine->GetGlobalFunctionCount();
@@ -1226,18 +1262,35 @@ FString UAngelscriptSymbolExporter::GenerateNamespaceContent(const FString& Name
 			for (const FString& DocLine : DocLines)
 			{
 				if (Namespace.Len() != 0)
-					Lines.Add(FString::Printf(TEXT("    // %s"), *DocLine));
+					BodyLines.Add(FString::Printf(TEXT("    // %s"), *DocLine));
 				else
-					Lines.Add(FString::Printf(TEXT("// %s"), *DocLine));
+					BodyLines.Add(FString::Printf(TEXT("// %s"), *DocLine));
 			}
 		}
 
 		// 函数声明
 		if (Namespace.Len() != 0)
-			Lines.Add(FString::Printf(TEXT("    %s;"), *Signature));
+			BodyLines.Add(FString::Printf(TEXT("    %s;"), *Signature));
 		else
-			Lines.Add(FString::Printf(TEXT("%s;"), *Signature));
+			BodyLines.Add(FString::Printf(TEXT("%s;"), *Signature));
+
+		if (FuncName != TEXT("StaticClass"))
+			bHasNonStaticClassFunc = true;
 	}
+
+	// 如果命名空间为空或只包含 StaticClass()，则不导出
+	if (!bHasGlobalVars && !bHasNonStaticClassFunc)
+		return FString();
+
+	// 组装最终结果
+	TArray<FString> Lines;
+	if (Namespace.Len() != 0)
+	{
+		Lines.Add(FString::Printf(TEXT("namespace %s"), *Namespace));
+		Lines.Add(TEXT("{"));
+	}
+
+	Lines.Append(BodyLines);
 
 	// 命名空间结束
 	if (Namespace.Len() != 0)
@@ -1247,7 +1300,6 @@ FString UAngelscriptSymbolExporter::GenerateNamespaceContent(const FString& Name
 
 	Lines.Add(TEXT(""));
 
-	// 组装最终结果
 	FString Result;
 	for (const FString& Line : Lines)
 	{
